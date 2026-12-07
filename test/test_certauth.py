@@ -6,6 +6,8 @@ from certauth.certauth import main, CertificateAuthority, FileCache, LRUCache, R
 import tempfile
 from OpenSSL import crypto
 from OpenSSL.SSL import FILETYPE_PEM
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import pkcs12
 import datetime
 import time
 
@@ -40,9 +42,9 @@ def teardown_module():
 
 
 def verify_cert_san(cert, san_list):
-    assert cert.get_extension_count() == 1
-    sans = str(cert.get_extension(0)).split(',')
-    sans = [x.strip() for x in sans]
+    san = cert.to_cryptography().extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    sans = [('DNS:' if isinstance(n, x509.DNSName) else 'IP Address:') + str(n.value)
+            for n in san.value]
 
 
     print('{} vs {}'.format(set(sans), set(san_list)))
@@ -130,7 +132,7 @@ def test_file_ips(ca):
     wanted_ips = ['192.168.1.1', '10.1.1.1', '2001:0:0:0:0:0:0:1002']
     cert_filename = ca.cert_for_host('myhost', cert_ips=wanted_ips)
 
-    verify_san(ca, cert_filename, ['IP Address:192.168.1.1', 'IP Address:10.1.1.1', 'IP Address:2001:0:0:0:0:0:0:1002', 'DNS:myhost'])
+    verify_san(ca, cert_filename, ['IP Address:192.168.1.1', 'IP Address:10.1.1.1', 'IP Address:2001::1002', 'DNS:myhost'])
 
     os.remove(cert_filename)
 
@@ -148,7 +150,7 @@ def test_file_ips_and_fqdns(ca):
     cert_filename = ca.cert_for_host('myhost', cert_fqdns=wanted_fqdns, cert_ips=wanted_ips)
 
     verify_san(ca, cert_filename, ['DNS:example.com', 'DNS:example.net', 'DNS:example.org',
-                                   'IP Address:10.1.1.1', 'IP Address:2001:0:0:0:0:0:0:1002',
+                                   'IP Address:10.1.1.1', 'IP Address:2001::1002',
                                    'DNS:myhost'])
 
     os.remove(cert_filename)
@@ -158,7 +160,7 @@ def test_file_ipv6_wildcard_ignore(ca):
     filename = os.path.join(TEST_CA_DIR, '2001-0db8-85a3-0000-0000-8a2e-0370-7334.pem')
     assert cert_filename == filename
 
-    verify_san(ca, filename, ['IP Address:2001:DB8:85A3:0:0:8A2E:370:7334', 'DNS:2001:0db8:85a3:0000:0000:8a2e:0370:7334'])
+    verify_san(ca, filename, ['IP Address:2001:db8:85a3::8a2e:370:7334', 'DNS:2001:0db8:85a3:0000:0000:8a2e:0370:7334'])
 
     os.remove(filename)
 
@@ -258,7 +260,7 @@ def test_custom_not_before_not_after():
     buff_pk12 = ca.get_root_PKCS12()
     assert len(buff_pk12) > 0
 
-    cert = crypto.load_pkcs12(buff_pk12).get_certificate()
+    cert = crypto.X509.from_cryptography(pkcs12.load_pkcs12(buff_pk12, None).cert.certificate)
 
     expected_not_before = datetime.datetime.utcnow() - datetime.timedelta(seconds=60 * 60)
     expected_not_after = datetime.datetime.utcnow() + datetime.timedelta(seconds=60 * 60 * 24 * 3)
@@ -292,7 +294,18 @@ def test_ca_cert_in_mem():
     buff_pk12 = ca.get_root_PKCS12()
     assert len(buff_pk12) > 0
 
-    cert_pk12 = crypto.load_pkcs12(buff_pk12).get_certificate()
+    cert_pk12 = pkcs12.load_pkcs12(buff_pk12, None).cert.certificate
+
+
+def test_host_cert_authority_key_id():
+    ca = CertificateAuthority('Test CA', {}, 10)
+    cert, key = ca.load_cert('example.com')
+
+    ski = ca.ca_cert.to_cryptography().extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+    aki = cert.to_cryptography().extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+
+    assert not aki.critical
+    assert aki.value.key_identifier == ski.value.digest
 
 
 def test_ca_lru_cache():
