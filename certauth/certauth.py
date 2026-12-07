@@ -277,8 +277,11 @@ class CertificateAuthority(object):
         return crypto.X509.from_cryptography(cert), crypto.PKey.from_cryptography_key(key)
 
     def write_pem(self, buff, cert, key):
-        buff.write(crypto.dump_privatekey(FILETYPE_PEM, key))
-        buff.write(crypto.dump_certificate(FILETYPE_PEM, cert))
+        buff.write(key.to_cryptography_key().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        buff.write(cert.to_cryptography().public_bytes(serialization.Encoding.PEM))
 
     def read_pem(self, buff):
         cert = crypto.load_certificate(FILETYPE_PEM, buff.read())
