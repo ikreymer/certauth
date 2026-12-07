@@ -6,7 +6,13 @@ from io import BytesIO
 from OpenSSL import crypto
 from OpenSSL.SSL import FILETYPE_PEM
 
-import random
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+
+import datetime
 
 import ipaddress
 import tldextract
@@ -199,10 +205,10 @@ class CertificateAuthority(object):
         return res[2]
 
     def get_root_PKCS12(self):
-        p12 = crypto.PKCS12()
-        p12.set_certificate(self.ca_cert)
-        p12.set_privatekey(self.ca_key)
-        return p12.export()
+        return pkcs12.serialize_key_and_certificates(
+            None, self.ca_key.to_cryptography_key(),
+            self.ca_cert.to_cryptography(), None,
+            serialization.NoEncryption())
 
     def get_root_pem(self):
         return self.ca_file_cache.get(ROOT_CA)
@@ -210,43 +216,33 @@ class CertificateAuthority(object):
     def get_root_pem_filename(self):
         return self.ca_file_cache.ca_file
 
-    def _make_cert(self, certname):
-        cert = crypto.X509()
-        cert.set_serial_number(random.randint(0, 2 ** 64 - 1))
-        cert.get_subject().CN = certname
-
-        cert.set_version(2)
-        cert.gmtime_adj_notBefore(self.cert_not_before)
-        cert.gmtime_adj_notAfter(self.cert_not_after)
-        return cert
+    def _make_cert(self, certname, key, issuer=None):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, certname)])
+        return (x509.CertificateBuilder()
+                .serial_number(x509.random_serial_number())
+                .subject_name(subject)
+                .issuer_name(issuer or subject)
+                .public_key(key.public_key())
+                .not_valid_before(now + datetime.timedelta(seconds=self.cert_not_before))
+                .not_valid_after(now + datetime.timedelta(seconds=self.cert_not_after)))
 
     def generate_ca_root(self, ca_name, hash_func=DEF_HASH_FUNC):
         # Generate key
-        key = crypto.PKey()
-        key.generate_key(crypto.TYPE_RSA, 2048)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
         # Generate cert
-        cert = self._make_cert(ca_name)
+        cert = (self._make_cert(ca_name, key)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False,
+                                         key_cert_sign=True, crl_sign=True,
+                                         encipher_only=False, decipher_only=False),
+                           critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                           critical=False)
+            .sign(key, getattr(hashes, hash_func.upper())()))
 
-        cert.set_issuer(cert.get_subject())
-        cert.set_pubkey(key)
-        cert.add_extensions([
-            crypto.X509Extension(b"basicConstraints",
-                                 True,
-                                 b"CA:TRUE, pathlen:0"),
-
-            crypto.X509Extension(b"keyUsage",
-                                 True,
-                                 b"keyCertSign, cRLSign"),
-
-            crypto.X509Extension(b"subjectKeyIdentifier",
-                                 False,
-                                 b"hash",
-                                 subject=cert),
-            ])
-        cert.sign(key, hash_func)
-
-        return cert, key
+        return crypto.X509.from_cryptography(cert), crypto.PKey.from_cryptography_key(key)
 
     def generate_host_cert(self, host, root_cert, root_key,
                            wildcard=False,
@@ -255,45 +251,26 @@ class CertificateAuthority(object):
                            cert_ips=set(),
                            cert_fqdns=set()):
 
-        utf8_host = host.encode('utf-8')
-
         # Generate key
-        key = crypto.PKey()
-        key.generate_key(crypto.TYPE_RSA, 2048)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
-        # Generate CSR
-        req = crypto.X509Req()
-        req.get_subject().CN = utf8_host
-        req.set_pubkey(key)
-        req.sign(key, hash_func)
-
-        # Generate Cert
-        cert = self._make_cert(utf8_host)
-
-        cert.set_issuer(root_cert.get_subject())
-        cert.set_pubkey(req.get_pubkey())
-
-        all_hosts = ['DNS:'+host]
+        all_hosts = [x509.DNSName(host)]
 
         if wildcard:
-            all_hosts += ['DNS:*.' + host]
+            all_hosts += [x509.DNSName('*.' + host)]
 
         elif is_ip:
-            all_hosts += ['IP:' + host]
+            all_hosts += [x509.IPAddress(ipaddress.ip_address(host))]
 
-        all_hosts += ['IP: {}'.format(ip) for ip in cert_ips]
-        all_hosts += ['DNS: {}'.format(fqdn) for fqdn in cert_fqdns]
+        all_hosts += [x509.IPAddress(ipaddress.ip_address(ip)) for ip in cert_ips]
+        all_hosts += [x509.DNSName(fqdn) for fqdn in cert_fqdns]
 
-        san_hosts = ', '.join(all_hosts)
-        san_hosts = san_hosts.encode('utf-8')
+        # Generate Cert
+        cert = (self._make_cert(host, key, root_cert.to_cryptography().subject)
+            .add_extension(x509.SubjectAlternativeName(all_hosts), critical=False)
+            .sign(root_key.to_cryptography_key(), getattr(hashes, hash_func.upper())()))
 
-        cert.add_extensions([
-            crypto.X509Extension(b'subjectAltName',
-                                 False,
-                                 san_hosts)])
-
-        cert.sign(root_key, hash_func)
-        return cert, key
+        return crypto.X509.from_cryptography(cert), crypto.PKey.from_cryptography_key(key)
 
     def write_pem(self, buff, cert, key):
         buff.write(crypto.dump_privatekey(FILETYPE_PEM, key))
