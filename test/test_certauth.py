@@ -42,7 +42,6 @@ def teardown_module():
 
 
 def verify_cert_san(cert, san_list):
-    assert cert.get_extension_count() == 1
     san = cert.to_cryptography().extensions.get_extension_for_class(x509.SubjectAlternativeName)
     sans = [('DNS:' if isinstance(n, x509.DNSName) else 'IP Address:') + str(n.value)
             for n in san.value]
@@ -296,6 +295,17 @@ def test_ca_cert_in_mem():
     assert len(buff_pk12) > 0
 
     cert_pk12 = pkcs12.load_pkcs12(buff_pk12, None).cert.certificate
+
+
+def test_host_cert_authority_key_id():
+    ca = CertificateAuthority('Test CA', {}, 10)
+    cert, key = ca.load_cert('example.com')
+
+    ski = ca.ca_cert.to_cryptography().extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+    aki = cert.to_cryptography().extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+
+    assert not aki.critical
+    assert aki.value.key_identifier == ski.value.digest
 
 
 def test_ca_lru_cache():

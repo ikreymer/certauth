@@ -265,10 +265,14 @@ class CertificateAuthority(object):
         all_hosts += [x509.IPAddress(ipaddress.ip_address(ip)) for ip in cert_ips]
         all_hosts += [x509.DNSName(fqdn) for fqdn in cert_fqdns]
 
+        root_key = root_key.to_cryptography_key()
+
         # Generate Cert
         cert = (self._make_cert(host, key, root_cert.to_cryptography().subject)
             .add_extension(x509.SubjectAlternativeName(all_hosts), critical=False)
-            .sign(root_key.to_cryptography_key(), getattr(hashes, hash_func.upper())()))
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_key.public_key()),
+                           critical=False)
+            .sign(root_key, getattr(hashes, hash_func.upper())()))
 
         return crypto.X509.from_cryptography(cert), crypto.PKey.from_cryptography_key(key)
 
